@@ -1,6 +1,6 @@
 ---
 name: job-apply-assistant
-description: Evaluate recruiting-site job postings against the user's current resume, score fit, summarize company and JD details, and draft concise human-sounding recruiter greetings. Use when Codex needs to screen roles on Boss Zhipin, Liepin, or similar sites, prepare high-value outreach for a job search, or stage semi-automated job applications that stop for user confirmation before sending.
+description: Evaluate recruiting-site job postings against the user's current resume, score fit, summarize company and JD details, and draft concise human-sounding recruiter greetings. Use when the user wants to screen roles on Boss Zhipin (Boss直聘), Liepin (猎聘), or similar sites, prepare high-value outreach for a job search, or stage semi-automated job applications that stop for user confirmation before sending. Triggers on requests involving 投递简历, 找工作, 看岗位, BOSS直聘, 猎聘, recruiter greetings, or job fit scoring.
 ---
 
 # Job Apply Assistant
@@ -103,10 +103,28 @@ For every job worth keeping, write a standardized card with:
 - user strengths
 - user gaps or risks
 - resume adaptation note
-- recruiter greeting
+- `greeting_context` (structured payload — see Phase 6.5)
+- `recruiter_greeting` (left as `null` by the script; filled in Phase 6.5)
 - delivery status
 
 Use the output contract in [references/scoring-and-output.md](./references/scoring-and-output.md).
+
+### 6.5 Generate per-job greetings (Claude writes these, not the script)
+
+The script intentionally does NOT produce a final `recruiter_greeting` string anymore. It emits a structured `greeting_context` per card and leaves `recruiter_greeting` as `null`. The agent (Claude) MUST write each greeting from scratch before any delivery task can run.
+
+For every kept job:
+
+- read its `greeting_context` (jd_focus_points, matched_evidence, missing_dimensions, tone, soft_constraints)
+- write a recruiter greeting that:
+  - is unique to that job — no template reuse, no copy-paste across jobs
+  - paraphrases (does not quote) one concrete item from `jd_focus_points`
+  - ties it to one item from `matched_evidence` in plain working voice
+  - stays under ~100 Chinese chars unless the job complexity demands more
+  - never reads like a cover letter or AI motivation paragraph
+- write the result back into the card's `recruiter_greeting` and the delivery task's `final_greeting_text`
+
+If two greetings end up structurally similar (same opener, same evidence framing, same closer), rewrite one. `execute_delivery_tasks.py` runs a similarity check on load and refuses to execute when greetings collide — that gate exists specifically to catch lazy reuse.
 
 ### 7. Create the delivery task
 

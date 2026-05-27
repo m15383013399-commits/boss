@@ -42,3 +42,15 @@ Write in three short moves:
 ```
 
 Treat the example as shape guidance, not a reusable template.
+
+## Authoring rule (after the Codex → Claude migration)
+
+This skill no longer ships a templated greeting. `run_phase1.py` deliberately leaves `recruiter_greeting` as `null` and emits a structured `greeting_context` instead. The agent (Claude) must produce each greeting independently from that context — one per job, no shared opener, no shared closer.
+
+Concretely:
+
+- start each greeting from `greeting_context.jd_focus_points` + `greeting_context.matched_evidence`, not from this file's example
+- vary the opener across jobs — alternate between leading with the JD point, leading with the experience, or leading with a constraint observation
+- vary the closer — sometimes ask about the team's current focus, sometimes about a specific deliverable, sometimes propose a short call window
+- `execute_delivery_tasks.py` runs a pairwise similarity check on load and refuses to run if two greetings cross ~0.70 SequenceMatcher ratio; that gate exists to catch lazy reuse
+

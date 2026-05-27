@@ -208,7 +208,7 @@ class MatchResult:
     strengths: list[str]
     risks: list[str]
     resume_note: str
-    recruiter_greeting: str
+    greeting_context: dict[str, Any]
 
 
 @dataclass
@@ -220,7 +220,11 @@ class DeliveryTask:
     title: str
     recruiter_info: str
     recommended_resume_version: str
-    final_greeting_text: str
+    # Greeting MUST be filled in by the calling agent (Claude) per job,
+    # using the greeting_context from the assessment card. Left null on
+    # purpose so execute_delivery_tasks.py refuses to run unsupervised.
+    final_greeting_text: str | None
+    greeting_context: dict[str, Any]
     status: str
     action_payload: dict[str, Any] = field(default_factory=dict)
 
@@ -237,7 +241,10 @@ class AssessmentCard:
     strengths: list[str]
     risks: list[str]
     resume_note: str
-    recruiter_greeting: str
+    # The agent (Claude) writes the actual greeting per job from greeting_context.
+    # recruiter_greeting stays None until the agent fills it in.
+    recruiter_greeting: str | None
+    greeting_context: dict[str, Any]
     status: str
 
 
@@ -391,7 +398,9 @@ def score_job(profile: CandidateProfile, job: JobPosting) -> MatchResult:
     strengths = build_strengths(profile, domain_job_tags, responsibility_job_tags, tech_job_tags)
     risks = build_risks(profile, job, domain_job_tags, responsibility_job_tags, tech_job_tags)
     resume_note = "当前先使用 base 简历；如果进入高优先级投递，建议把最贴近该岗位的数仓/数据中台经历前置。"
-    recruiter_greeting = build_greeting(profile, job)
+    greeting_context = build_greeting_context(
+        profile, job, domain_job_tags, responsibility_job_tags, tech_job_tags
+    )
 
     return MatchResult(
         total_score=total_score,
@@ -401,7 +410,7 @@ def score_job(profile: CandidateProfile, job: JobPosting) -> MatchResult:
         strengths=strengths,
         risks=risks,
         resume_note=resume_note,
-        recruiter_greeting=recruiter_greeting,
+        greeting_context=greeting_context,
     )
 
 
@@ -471,15 +480,59 @@ def build_risks(
     return risks[:3]
 
 
-def build_greeting(profile: CandidateProfile, job: JobPosting) -> str:
-    focus = job.jd_summary[0] if job.jd_summary else job.title
-    focus = focus[:36]
-    evidence = "、".join(profile.highlighted_evidence[:2]) if profile.highlighted_evidence else "数据产品相关项目"
-    return (
-        f"您好，看了下这个岗位，和我过往做 {evidence} 相关产品的经历比较贴近。"
-        f"尤其您这边提到的“{focus}”，我之前有过相近的需求抽象和推进落地经验。"
-        "如果方便的话，想进一步了解下这个岗位当前最核心的建设重点。"
-    )
+def build_greeting_context(
+    profile: CandidateProfile,
+    job: JobPosting,
+    domain_job_tags: list[str],
+    responsibility_job_tags: list[str],
+    tech_job_tags: list[str],
+) -> dict[str, Any]:
+    """Produce the structured payload the calling agent (Claude) needs to write
+    a unique recruiter greeting for THIS job. Intentionally does NOT produce a
+    final string — every greeting must be authored per-job by the agent to
+    avoid the obvious-batch-message pattern that recruiters/风控 systems flag.
+    """
+    matched_domains = uniq(list(set(profile.domain_tags) & set(domain_job_tags)))
+    matched_resp = uniq(list(set(profile.responsibility_tags) & set(responsibility_job_tags)))
+    matched_tech = uniq(list(set(profile.technical_tags) & set(tech_job_tags)))
+
+    missing_domains = [tag for tag in domain_job_tags if tag not in profile.domain_tags]
+    missing_resp = [tag for tag in responsibility_job_tags if tag not in profile.responsibility_tags]
+
+    # Pick 2-3 concrete JD focus points worth referencing, not the whole summary
+    jd_focus_points = [item for item in job.jd_summary[:3] if item]
+    if not jd_focus_points and job.requirements:
+        jd_focus_points = [normalize_text(item) for item in job.requirements[:2] if item]
+
+    return {
+        "company_name": job.company_name,
+        "job_title": job.title,
+        "jd_focus_points": jd_focus_points,
+        "matched_evidence": {
+            "domains": matched_domains[:3],
+            "responsibilities": matched_resp[:3],
+            "tech": matched_tech[:3],
+            "highlighted": profile.highlighted_evidence[:4],
+        },
+        "missing_dimensions": {
+            "domains": missing_domains[:2],
+            "responsibilities": missing_resp[:2],
+        },
+        "tone": "专业克制",
+        "soft_constraints": [
+            "≤ 100 中文字符，整段一气呵成",
+            "只挑 1 个 JD 焦点 + 1 条简历证据，不要全部堆进去",
+            "用工作中说人话的语气，不要写求职信腔/AI 励志腔",
+            "不要直接引用 JD 原文，要复述/抽象",
+            "每条投递的语气和切入点都要不同，禁止跨岗位复用句式",
+            "结尾可以约一句具体的进一步沟通，但不要客套",
+        ],
+        # Soft guidance only — the agent MUST rewrite, not copy this.
+        "scaffold_hint": (
+            f"可以从 {(matched_domains or matched_resp or profile.highlighted_evidence or ['相关经验'])[0]} "
+            f"切入，对应 JD 里 {(jd_focus_points or [job.title])[0][:30]} 这个点。"
+        ),
+    }
 
 
 def build_card(job: JobPosting, match: MatchResult) -> AssessmentCard:
@@ -506,7 +559,8 @@ def build_card(job: JobPosting, match: MatchResult) -> AssessmentCard:
         strengths=match.strengths,
         risks=match.risks,
         resume_note=match.resume_note,
-        recruiter_greeting=match.recruiter_greeting,
+        recruiter_greeting=None,
+        greeting_context=match.greeting_context,
         status="待确认",
     )
 
@@ -520,7 +574,11 @@ def build_delivery_task(job: JobPosting, match: MatchResult) -> DeliveryTask:
         title=job.title,
         recruiter_info=job.recruiter_info,
         recommended_resume_version="base",
-        final_greeting_text=match.recruiter_greeting,
+        # Left null on purpose. The calling agent (Claude) must author a
+        # unique greeting per job from greeting_context before this task
+        # can be executed. execute_delivery_tasks.py rejects null/duplicate.
+        final_greeting_text=None,
+        greeting_context=match.greeting_context,
         status="pending_confirmation",
         action_payload={
             "open_job_url": job.url,
@@ -546,8 +604,23 @@ def render_text_card(card: AssessmentCard) -> str:
     lines.extend(f"- {item}" for item in card.strengths)
     lines.append("【你的劣势/风险】")
     lines.extend(f"- {item}" for item in card.risks)
-    lines.append("【建议打招呼】")
-    lines.append(card.recruiter_greeting)
+    lines.append("【打招呼上下文 (需 Claude 现场为此岗位独立撰写问候语)】")
+    ctx = card.greeting_context or {}
+    focus_points = ctx.get("jd_focus_points") or []
+    matched = ctx.get("matched_evidence") or {}
+    matched_flat = [
+        *(matched.get("domains") or []),
+        *(matched.get("responsibilities") or []),
+        *(matched.get("tech") or []),
+    ]
+    if focus_points:
+        lines.append("- JD 焦点候选：" + " / ".join(focus_points[:3]))
+    if matched_flat:
+        lines.append("- 简历命中证据：" + " / ".join(uniq(matched_flat)[:5]))
+    if ctx.get("missing_dimensions", {}).get("domains"):
+        lines.append("- 注意缺口：" + " / ".join(ctx["missing_dimensions"]["domains"]))
+    lines.append("- 风格：" + ctx.get("tone", "专业克制") + "，约束见 greeting_context.soft_constraints")
+    lines.append("- 当前 recruiter_greeting 为 null，待 Claude 为此岗位独立生成后回填")
     lines.append("【简历建议】")
     lines.append(f"- {card.resume_note}")
     lines.append("【状态】")

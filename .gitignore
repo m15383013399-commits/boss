@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .selenium/
 chromedriver-win64/
+chromedriver/
+drivers/
 resume.pdf
 base简历.pdf
 output/
@@ -9,3 +11,7 @@ job-apply-assistant/browser-profile/
 job-apply-assistant/output/
 job-apply-assistant/snapshots/
 job-apply-assistant/local-codex-workflow/
+
+# Claude Code project-level config (may contain secrets like GitHub PAT)
+.claude/
+.claude.json

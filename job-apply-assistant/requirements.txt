@@ -1,0 +1,5 @@
+beautifulsoup4
+pypdf
+requests
+selenium
+selenium-stealth>=1.0.6

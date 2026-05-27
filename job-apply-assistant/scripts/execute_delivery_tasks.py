@@ -11,6 +11,7 @@ from urllib.parse import urlparse, urlunparse
 
 from collect_jobs import (
     attach_chrome_driver,
+    apply_stealth,
     normalize_job_url,
     scroll_boss_job_list,
     wait_for_boss_job_cards,
@@ -126,11 +127,119 @@ def safe_navigate(driver, url: str, timeout: float = 15.0) -> None:
 
 
 def pause_for_human(min_seconds: float, max_seconds: float) -> None:
+    """Random sleep between min/max, with a 5% chance to add a 5-15s "looked at
+    my phone" long pause on top. Inputs are jittered +/-15% so callers passing
+    round numbers (e.g. 1.2, 0.3) don't produce an obvious periodic signature.
+    """
     lower = max(0.0, min(min_seconds, max_seconds))
     upper = max(lower, max(min_seconds, max_seconds))
     if upper <= 0:
         return
-    time.sleep(random.uniform(lower, upper))
+    # +/-15% drift on both bounds to defeat round-number timing fingerprints
+    lower = max(0.0, lower * random.uniform(0.85, 1.15))
+    upper = max(lower, upper * random.uniform(0.85, 1.15))
+    delay = random.uniform(lower, upper)
+    # 5% chance: add a long "distracted human" pause (5-15s on top)
+    if random.random() < 0.05:
+        delay += random.uniform(5.0, 15.0)
+    time.sleep(delay)
+
+
+# ---------------------------------------------------------------------------
+# Human-like typing
+# ---------------------------------------------------------------------------
+
+def _is_cjk(ch: str) -> bool:
+    if not ch:
+        return False
+    code = ord(ch)
+    # CJK Unified Ideographs + common punctuation ranges
+    return (0x4E00 <= code <= 0x9FFF) or (0x3000 <= code <= 0x303F) or (0xFF00 <= code <= 0xFFEF)
+
+
+def human_type(element, text: str) -> None:
+    """Type `text` into `element` character-by-character with randomized cadence,
+    occasional "thinking" pauses, and rare long pauses. Multi-line input uses
+    Shift+Enter. No JS DOM injection — every character goes through real
+    keyboard events so the page sees a genuine input stream.
+    """
+    from selenium.webdriver.common.keys import Keys
+
+    if not text:
+        return
+
+    lines = text.splitlines() or [text]
+    char_since_pause = 0
+    pause_threshold = random.randint(5, 15)
+
+    for line_idx, line in enumerate(lines):
+        for ch in line:
+            element.send_keys(ch)
+            # CJK input gets a slightly longer per-char delay to approximate IME
+            if _is_cjk(ch):
+                time.sleep(random.uniform(0.06, 0.22))
+            else:
+                time.sleep(random.uniform(0.04, 0.16))
+            char_since_pause += 1
+            # Occasional short thinking pause every 5-15 chars
+            if char_since_pause >= pause_threshold:
+                time.sleep(random.uniform(0.2, 0.6))
+                char_since_pause = 0
+                pause_threshold = random.randint(5, 15)
+            # Rare long pause (3%) — looked away, reread, etc.
+            if random.random() < 0.03:
+                time.sleep(random.uniform(0.8, 2.0))
+        # Inter-line: shift+enter for soft newline inside chat editor
+        if line_idx < len(lines) - 1:
+            element.send_keys(Keys.SHIFT, Keys.ENTER)
+            time.sleep(random.uniform(0.15, 0.4))
+
+
+# ---------------------------------------------------------------------------
+# Greeting validation (reject empty / duplicate before any browser work)
+# ---------------------------------------------------------------------------
+
+def _greeting_similarity(a: str, b: str) -> float:
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a or "", b or "").ratio()
+
+
+def validate_greetings(tasks: list[dict[str, Any]]) -> None:
+    """Reject tasks whose final_greeting_text is empty or too similar to another
+    task's greeting. This is the gate that forces the calling agent (Claude) to
+    actually author each greeting per-job instead of reusing one template.
+    """
+    problems: list[str] = []
+    cleaned: list[tuple[int, str, str]] = []
+    for idx, task in enumerate(tasks):
+        greeting_raw = task.get("final_greeting_text")
+        greeting = (greeting_raw or "").strip() if isinstance(greeting_raw, str) else ""
+        if not greeting:
+            problems.append(
+                f"  Task #{idx} ({task.get('company_name') or task.get('job_url')}): "
+                "final_greeting_text is null/empty. Claude must author it from greeting_context "
+                "before this task can be executed."
+            )
+            continue
+        cleaned.append((idx, greeting, task.get("company_name") or task.get("job_url") or ""))
+
+    # Pairwise similarity check
+    threshold = 0.7
+    for i in range(len(cleaned)):
+        for j in range(i + 1, len(cleaned)):
+            ratio = _greeting_similarity(cleaned[i][1], cleaned[j][1])
+            if ratio >= threshold:
+                problems.append(
+                    f"  Tasks #{cleaned[i][0]} ({cleaned[i][2]}) and #{cleaned[j][0]} ({cleaned[j][2]}) "
+                    f"have greeting similarity {ratio:.2f} >= {threshold} — rewrite at least one."
+                )
+
+    if problems:
+        raise SystemExit(
+            "Greeting validation failed. The skill no longer ships a templated greeting; "
+            "Claude must write each greeting per-job using greeting_context.\n"
+            + "\n".join(problems)
+        )
 
 
 def wait_for_new_window(driver, existing_handles: set[str], timeout: float = 12.0) -> str:
@@ -302,17 +411,42 @@ def page_text(driver) -> str:
 
 
 def click_element(driver, element, strategy: str) -> None:
+    """Click `element` using the requested strategy. The "action" strategy is
+    upgraded to approach the target via an off-axis waypoint with randomized
+    dwell, so the mouse trajectory looks less like a teleport-then-click and
+    more like a human approach.
+    """
     from selenium.webdriver.common.action_chains import ActionChains
 
     driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", element)
-    time.sleep(0.2)
+    time.sleep(random.uniform(0.15, 0.35))
 
     if strategy == "native":
         element.click()
         return
     if strategy == "action":
-        ActionChains(driver).move_to_element(element).pause(0.15).click(element).perform()
-        return
+        # Approach via an off-axis waypoint then settle on the target.
+        # ActionChains can't draw bezier curves natively, but a 2-segment
+        # path with humanized dwell already defeats the simplest detectors.
+        actions = ActionChains(driver)
+        try:
+            offset_x = random.choice([-1, 1]) * random.randint(30, 80)
+            offset_y = random.choice([-1, 1]) * random.randint(20, 60)
+            actions.move_to_element_with_offset(element, offset_x, offset_y)
+            actions.pause(random.uniform(0.10, 0.30))
+            actions.move_to_element(element)
+            actions.pause(random.uniform(0.05, 0.15))
+            actions.click(element)
+            actions.perform()
+            return
+        except Exception:
+            # If the waypoint move failed (e.g. offset outside viewport),
+            # fall through to a plain move_to_element + click — still better
+            # than the original instant-jump because we add a real dwell.
+            ActionChains(driver).move_to_element(element).pause(
+                random.uniform(0.12, 0.28)
+            ).click(element).perform()
+            return
     if strategy == "js":
         driver.execute_script("arguments[0].click();", element)
         return
@@ -665,70 +799,37 @@ def find_matching_message_after(before_texts: list[str], after_texts: list[str],
 
 
 def write_chat_message(driver, element, message: str) -> None:
+    """Focus the chat input and type `message` like a human. Uses real keyboard
+    events only — no JS DOM injection fallback, because direct-set bypasses
+    input handlers and is one of the strongest 风控 signals on Boss.
+    If keyboard input visibly fails to match the message, we raise so the
+    caller decides what to do (skip the task, not silently substitute).
+    """
     from selenium.webdriver.common.keys import Keys
 
-    driver.execute_script(
-        """
-        const el = arguments[0];
-        if (!el) return;
-        el.focus();
-        if (el.isContentEditable) {
-            el.innerHTML = '';
-        } else if (typeof el.value === 'string') {
-            el.value = '';
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        """,
-        element,
-    )
-
+    # Real click to focus (avoids JS-only focus that anti-bot tracks)
     element.click()
+    time.sleep(random.uniform(0.15, 0.35))
+
+    # Clear any existing content with real keystrokes
     try:
         element.send_keys(Keys.CONTROL, "a")
+        time.sleep(random.uniform(0.05, 0.15))
         element.send_keys(Keys.DELETE)
+        time.sleep(random.uniform(0.05, 0.15))
     except Exception:
         pass
 
-    lines = message.splitlines() or [message]
-    for index, line in enumerate(lines):
-        if line:
-            element.send_keys(line)
-        if index < len(lines) - 1:
-            element.send_keys(Keys.SHIFT, Keys.ENTER)
+    human_type(element, message)
 
+    # Verify the editor actually received the text. If not, surface the failure
+    # rather than silently injecting via JS (which would defeat the point).
     written = read_editor_text(driver, element)
-    if normalize_text(written) == normalize_text(message):
-        return
-
-    driver.execute_script(
-        """
-        const el = arguments[0];
-        const text = arguments[1];
-        el.focus();
-        if (el.isContentEditable) {
-            el.innerHTML = '';
-            const lines = text.split('\\n');
-            lines.forEach((line, idx) => {
-                if (idx > 0) {
-                    el.appendChild(document.createElement('div'));
-                }
-                const target = idx > 0 ? el.lastChild : el;
-                if (line) {
-                    target.appendChild(document.createTextNode(line));
-                } else {
-                    target.appendChild(document.createElement('br'));
-                }
-            });
-        } else if (typeof el.value === 'string') {
-            el.value = text;
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        """,
-        element,
-        message,
-    )
+    if normalize_text(written) != normalize_text(message):
+        raise RuntimeError(
+            "Chat input did not capture the typed greeting; aborting this task "
+            "instead of falling back to JS DOM injection."
+        )
 
 
 def send_chat_message(driver, element) -> None:
@@ -925,11 +1026,16 @@ def main() -> None:
     if args.send_mode == "draft" and len(tasks) > 1:
         tasks = tasks[:1]
 
+    # Gate: reject empty/duplicate greetings before opening the browser.
+    # Forces the calling agent (Claude) to actually author each greeting.
+    validate_greetings(tasks)
+
     driver = attach_chrome_driver(
         driver_path=args.driver_path,
         debugger_address=args.debugger_address,
         browser_binary=args.browser_binary,
     )
+    apply_stealth(driver)
     try:
         current_jobs_url = args.jobs_url
         if not current_jobs_url:

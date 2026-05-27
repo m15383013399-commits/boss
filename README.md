@@ -1,263 +1,163 @@
-# Job Apply Assistant
+# Job Apply Assistant — Claude Code 版
 
-一个面向招聘网站半自动投递流程的 Codex skill 项目。当前版本优先解决“高回复率的精投”，而不是海投。
+一个面向招聘网站半自动投递流程的 **Claude Code skill**。当前版本优先解决"高回复率的精投"而不是海投。
 
-当前支持的核心能力：
-- 采集 `Boss直聘`、`猎聘` 等页面上的岗位信息
-- 将岗位数据标准化为统一 JSON 结构
-- 读取当前简历并对岗位做匹配评分
-- 输出岗位评估卡、优势、风险和站内问候语
-- 在 Boss 网页端打开聊天、填入问候语，并支持确认后发送
+> 📌 **分支说明**
+> - `main` —— 原 Codex skill 版本（按 `~/.codex/skills/` 安装）
+> - `claude-code` ← **你正在看的分支**：Claude Code 版本，做了反风控加固、问候语流程改造、移除 Codex 专用文件
 
-## 当前能力
+## 与 main (Codex 版) 的关键差异
 
-### `run_phase1.py`
-- 读取简历
-- 读取标准化岗位 JSON
-- 生成匹配评分、岗位评估卡、问候语
-- 生成待发送任务
+| 维度 | main (Codex) | claude-code (本分支) |
+|---|---|---|
+| 安装路径 | `~/.codex/skills/job-apply-assistant/` | 项目级 `.claude/skills/job-apply-assistant/` 或用户级 `~/.claude/skills/` |
+| 问候语生成 | Python 脚本拼接模板 | 脚本不生成，由 Claude 现场为每个岗位独立撰写（防 HR 一眼识别批量） |
+| 反风控 | sleep + jitter | 新增 selenium-stealth、CDP webdriver 隐藏、逐字符打字、鼠标路点轨迹、HTTP 头补齐、greeting 相似度拦截 |
+| Codex 专用文件 | `agents/openai.yaml`、`scripts/install_skill.py` | 已移除 |
 
-### `collect_jobs.py`
-- 解析 HTML 快照
-- 通过 `requests` 抓取公开页面
-- 通过 Selenium 附着到已登录浏览器
-- 支持从 `Boss直聘` 结果页实时点击岗位并读取右侧 JD 详情
-- 支持持续滚动到页面没有新岗位为止，再停止抓取
+## 安装
 
-## 当前限制
+### 1. 把 skill 放到 Claude Code 能识别的位置
 
-- 真实站点采集目前优先支持 `Boss直聘`
-- `猎聘` 解析器仍以通用解析为主，真实页面还需要继续调优
-- Boss 聊天执行目前依赖网页端现有结构，页面改版后可能需要同步调整选择器
-- Boss 的薪资文本存在字体混淆，严格薪资过滤还需要继续完善
-
-## 仓库结构
-
-```text
-job-apply-assistant/
-  README.md
-  requirements.txt
-  .gitignore
-  job-apply-assistant/
-    SKILL.md
-    agents/
-    examples/
-    references/
-    scripts/
-```
-
-## 安装依赖
+**项目级（推荐）**：clone 后把 `job-apply-assistant/` 放到你的项目的 `.claude/skills/` 下：
 
 ```powershell
-python -m pip install -r requirements.txt
+cd <你的工作目录>
+mkdir -p .claude\skills
+git clone -b claude-code https://github.com/m15383013399-commits/boss.git temp-boss
+Copy-Item -Recurse temp-boss\job-apply-assistant .claude\skills\
+Remove-Item -Recurse temp-boss
 ```
 
-## 准备简历
-
-把你的简历放到仓库根目录，文件名默认是：
-
-- `resume.pdf`
-
-如果你想用别的路径，可以改：
-
-- `job-apply-assistant/scripts/default_config.json`
-
-里的 `resume_source` 字段，或者在运行时通过 `--resume-source` 传入。
-
-## 示例配置
-
-仓库里提供了一个可直接复制修改的示例配置：
-
-- `job-apply-assistant/examples/config.example.json`
-
-建议复制成你自己的运行配置，例如：
+**用户级**（所有项目都能用）：
 
 ```powershell
-Copy-Item "./job-apply-assistant/examples/config.example.json" "./job-apply-assistant/examples/config.local.json"
+git clone -b claude-code https://github.com/m15383013399-commits/boss.git temp-boss
+Copy-Item -Recurse temp-boss\job-apply-assistant $env:USERPROFILE\.claude\skills\
+Remove-Item -Recurse temp-boss
 ```
 
-## 运行方式
-
-### 1. 直接用样例岗位测试
+### 2. 安装 Python 依赖
 
 ```powershell
-python "./job-apply-assistant/scripts/run_phase1.py" `
-  --jobs "./job-apply-assistant/scripts/sample_jobs.json" `
-  --config "./job-apply-assistant/scripts/default_config.json"
+python -m pip install -r .claude\skills\job-apply-assistant\requirements.txt
 ```
 
-### 2. 先采集 Boss 页面，再做评估
+依赖：`beautifulsoup4`、`pypdf`、`requests`、`selenium`、`selenium-stealth`
 
-先启动一个可见 Chrome，会话单独存放：
+### 3. 放简历
+
+把简历 PDF 放到工作目录根，文件名默认 `resume.pdf`。或者改 `.claude/skills/job-apply-assistant/scripts/default_config.json` 里的 `resume_source`。
+
+### 4. ChromeDriver
+
+不用手动下载。**Selenium 4.6+ 内置 Selenium Manager 会自动匹配**你本机 Chrome 版本拉对应 chromedriver。所以原 README 里的 `--driver-path` 参数现在可以省略。
+
+如果你**已经**有 chromedriver 文件想用，照旧传 `--driver-path` 即可。
+
+## 运行
+
+### Phase 1：评估 + 起草
+
+**用样例先跑通**：
 
 ```powershell
-python "./job-apply-assistant/scripts/collect_jobs.py" `
-  --platform boss `
-  --mode browser `
-  --session-launch `
-  --browser chrome `
-  --driver-path "./drivers/chromedriver.exe" `
-  --browser-binary "C:\Program Files\Google\Chrome\Application\chrome.exe" `
-  --user-data-dir "./job-apply-assistant/browser-profile" `
-  --urls "https://www.bosszhipin.com/" `
-  --output "./job-apply-assistant/output/browser-session.json"
+python .claude\skills\job-apply-assistant\scripts\run_phase1.py `
+  --jobs .claude\skills\job-apply-assistant\scripts\sample_jobs.json `
+  --config .claude\skills\job-apply-assistant\scripts\default_config.json
 ```
 
-然后在浏览器里登录并打开目标搜索结果页，再附着抓取：
+**采集真实 Boss 岗位**：先启动一个可见 Chrome（开启远程调试端口）：
 
 ```powershell
-python "./job-apply-assistant/scripts/collect_jobs.py" `
+& "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222
+```
+
+在浏览器里登录 Boss，打开搜索结果页。然后：
+
+```powershell
+python .claude\skills\job-apply-assistant\scripts\collect_jobs.py `
   --platform boss `
   --mode browser `
   --live-extract `
   --browser chrome `
-  --driver-path "./drivers/chromedriver.exe" `
   --debugger-address "127.0.0.1:9222" `
-  --browser-binary "C:\Program Files\Google\Chrome\Application\chrome.exe" `
-  --wait-seconds 1.2 `
   --max-jobs 10 `
-  --output "./job-apply-assistant/output/boss-jobs-live.json"
+  --output .\output\boss-jobs.json
 ```
 
-如果你的 Boss 列表页是“滚动到底部后继续刷新新岗位”，可以把 `--max-jobs` 设成 `0`，
-让脚本持续滚动直到连续几轮都没有新岗位出现：
+接着评估：
 
 ```powershell
-python "./job-apply-assistant/scripts/collect_jobs.py" `
-  --platform boss `
-  --mode browser `
-  --live-extract `
-  --browser chrome `
-  --driver-path "./chromedriver-win64/chromedriver-win64/chromedriver.exe" `
+python .claude\skills\job-apply-assistant\scripts\run_phase1.py `
+  --jobs .\output\boss-jobs.json `
+  --output-json .\output\assessments.json `
+  --output-text .\output\assessments.txt
+```
+
+### Phase 1.5：让 Claude 为每个岗位独立写问候语
+
+打开 Claude Code，让它读 `output/assessments.json`，对每个 delivery task 用其 `greeting_context` 字段写一条独立问候语，回填到 `final_greeting_text`。
+
+⚠️ 跟以前不同：**脚本不会再帮你拼模板问候语**，`recruiter_greeting` 默认 `null`。这是为了避免每条投递长得一样，HR 一眼识破批量。
+
+### Phase 2：投递
+
+```powershell
+# 草稿模式（最稳）：只填 1 条，不发送，自己确认
+python .claude\skills\job-apply-assistant\scripts\execute_delivery_tasks.py `
+  --tasks .\output\assessments.json `
   --debugger-address "127.0.0.1:9222" `
-  --browser-binary "C:\Program Files\Google\Chrome\Application\chrome.exe" `
-  --wait-seconds 1.2 `
-  --max-jobs 0 `
-  --idle-rounds 3 `
-  --scroll-pause 1.2 `
-  --scroll-timeout 8 `
-  --output "./job-apply-assistant/output/boss-jobs-live.json"
-```
+  --send-mode draft
 
-最后做岗位评估：
-
-```powershell
-python "./job-apply-assistant/scripts/run_phase1.py" `
-  --jobs "./job-apply-assistant/output/boss-jobs-live.json" `
-  --config "./job-apply-assistant/scripts/default_config.json" `
-  --output-json "./job-apply-assistant/output/boss-live-assessments.json" `
-  --output-text "./job-apply-assistant/output/boss-live-assessments.txt"
-```
-
-### 3. 将问候语填入 Boss 聊天框
-
-生成 `boss-live-assessments.json` 后，可以直接读取其中的 `delivery_tasks`，
-自动在 Boss 网页端打开对应聊天，并把问候语填进去。
-
-执行层默认会走一套更保守的低风控策略：
-
-- 默认使用 `preserve_jobs_tab`，保留一个 Boss 列表页标签不动
-- 每条沟通任务在临时标签页里完成，避免频繁从聊天页再返回列表页
-- 每个关键动作之间都会加入随机停顿
-- 每条任务之间也会加入更长一点的冷却时间
-- 如果页面掉进 `browser-check` / `_security_check`，脚本会尽快停下来，不继续硬刷
-
-默认推荐先用 `draft` 模式，只填入 1 条，不发送：
-
-```powershell
-python "./job-apply-assistant/scripts/execute_delivery_tasks.py" `
-  --tasks "./job-apply-assistant/output/boss-live-assessments.json" `
-  --driver-path "./chromedriver-win64/chromedriver-win64/chromedriver.exe" `
-  --debugger-address "127.0.0.1:9222" `
-  --send-mode draft `
-  --output "./job-apply-assistant/output/delivery-execution.json"
-```
-
-如果你想自己在浏览器里逐条确认，就用 `confirm` 模式。
-脚本会先填好当前消息，等你在 Boss 页面里手动点发送；
-一旦检测到该条消息已发出，就会自动回到职位列表并切到下一条：
-
-```powershell
-python "./job-apply-assistant/scripts/execute_delivery_tasks.py" `
-  --tasks "./job-apply-assistant/output/boss-live-assessments.json" `
-  --driver-path "./chromedriver-win64/chromedriver-win64/chromedriver.exe" `
+# 确认模式：自动填好等你点发送
+python .claude\skills\job-apply-assistant\scripts\execute_delivery_tasks.py `
+  --tasks .\output\assessments.json `
   --debugger-address "127.0.0.1:9222" `
   --send-mode confirm `
-  --max-tasks 5 `
-  --output "./job-apply-assistant/output/delivery-execution.json"
-```
+  --max-tasks 5
 
-确认流程稳定后，再切到真正自动发送：
-
-```powershell
-python "./job-apply-assistant/scripts/execute_delivery_tasks.py" `
-  --tasks "./job-apply-assistant/output/boss-live-assessments.json" `
-  --driver-path "./chromedriver-win64/chromedriver-win64/chromedriver.exe" `
+# 全自动发送（注意风控！每天 ≤10 条）
+python .claude\skills\job-apply-assistant\scripts\execute_delivery_tasks.py `
+  --tasks .\output\assessments.json `
   --debugger-address "127.0.0.1:9222" `
   --send-mode send `
-  --max-tasks 5 `
-  --output "./job-apply-assistant/output/delivery-execution.json"
+  --max-tasks 5
 ```
 
-说明：
+执行前脚本会校验：
+- 每条 task 的 `final_greeting_text` 非空
+- 任意两条 greeting 的 SequenceMatcher 相似度 < 0.70
 
-- `draft` 模式只会处理 1 条任务，并把内容留在聊天框里供你人工确认
-- `confirm` 模式会逐条填入消息，等你在浏览器里手动点发送；发送成功后脚本会自动切到下一条
-- `send` 模式会按当前筛出来的任务逐条进入聊天页并真实发送
-- 默认 `navigation-mode` 是 `preserve_jobs_tab`，更适合降低“聊天页返回列表页”带来的不稳定
-- `confirm` 模式下，如果你清空输入框而不是点击发送，脚本会把这一条视为跳过并继续后续任务
-- 这一步默认依赖你当前打开的 Boss 结果页；如果你有固定搜索 URL，也可以通过 `--jobs-url` 传入
-- 如果你想进一步放慢节奏，可以调大 `--action-pause-min/max` 和 `--between-task-pause-min/max`
-- 如果只是稳妥精投，建议 `confirm` 或 `send` 时单次先跑 `3-5` 条，不要长批量连续执行
+任意一条不满足就拒绝执行，要求重写。
 
-## 安装为 Codex skill
+## 关于风控的现实预期
 
-仓库里已经带了一个本地安装脚本：
+加固只是让脚本"不那么明显"，不能保证不被风控。Boss 还会看：
+- TLS / JA3 指纹（requests 库无法仿真）
+- 投递行为模式（连续投 N 条没有正常浏览）
+- 账号信号（新号、回复率低、IP 异常）
+- 平台 ML 模型（投递语义聚类）
 
-```powershell
-python "./job-apply-assistant/scripts/install_skill.py"
-```
-
-默认会把下面这些内容复制到你的本机 Codex skill 目录：
-
-- `job-apply-assistant/SKILL.md`
-- `job-apply-assistant/agents`
-- `job-apply-assistant/examples`
-- `job-apply-assistant/references`
-- `job-apply-assistant/scripts`
-
-目标目录默认是：
-
-- Windows: `%USERPROFILE%\.codex\skills\job-apply-assistant`
-- macOS/Linux: `~/.codex/skills/job-apply-assistant`
-
-如果你想覆盖已存在的安装版本：
-
-```powershell
-python "./job-apply-assistant/scripts/install_skill.py" --force
-```
-
-如果你要安装到自定义的 Codex home：
-
-```powershell
-python "./job-apply-assistant/scripts/install_skill.py" --codex-home "D:\custom-codex-home"
-```
+**实操建议**：
+- 每天 ≤ 10 条自动投递，**不要连续多天高频**
+- 优先用 `confirm` 模式，让自己点发送
+- 跑几条自动的，**穿插一些手动浏览**（看看不投的岗位、首页动态）
+- 一旦页面跳到 `browser-check` / `_security_check`，**立刻停 24 小时**
 
 ## 不要提交到仓库的内容
 
-这些目录或文件只属于本地运行环境，不应该公开：
+`.gitignore` 已经覆盖：
 
-- `resume.pdf`
-- `base简历.pdf`
-- `job-apply-assistant/browser-profile/`
-- `job-apply-assistant/output/`
-- `job-apply-assistant/snapshots/`
-- `.selenium/`
-- `chromedriver-win64/`
+- `resume.pdf` / `base简历.pdf` 等本地简历
+- `output/` 评估和投递记录
+- `job-apply-assistant/browser-profile/` Chrome 用户数据
+- `chromedriver-win64/` driver 文件
+- `__pycache__/`
 
 ## 后续方向
 
-- 完善 Boss 薪资解混
+- 完善 Boss 薪资字体反混淆
 - 调优猎聘真实页面解析
-- 让待发送任务进入“用户确认后发送”流程
-- 加入多版本简历和简历适配建议
+- 在投递间插入混淆性浏览动作
+- 考虑用 `curl_cffi` 替代 requests 以仿真 TLS 指纹

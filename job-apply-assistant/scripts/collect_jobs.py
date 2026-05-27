@@ -286,14 +286,94 @@ def dedupe_jobs(jobs: list[NormalizedJob]) -> list[NormalizedJob]:
     return result
 
 
-def fetch_url(url: str, cookie_header: str = "") -> str:
-    headers = {"User-Agent": USER_AGENT}
+def _origin_for(url: str) -> str:
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        return ""
+    return f"{parsed.scheme or 'https'}://{parsed.netloc}"
+
+
+def fetch_url(url: str, cookie_header: str = "", referer: str = "") -> str:
+    """HTTP GET with a fuller, more browser-like header set so the request
+    doesn't stand out as a bare scraper (only UA + Cookie was a giveaway).
+    """
+    origin = _origin_for(url)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,image/apng,*/*;q=0.8"
+        ),
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Sec-Ch-Ua": '"Google Chrome";v="135", "Chromium";v="135", "Not_A Brand";v="24"',
+        "Sec-Ch-Ua-Mobile": "?0",
+        "Sec-Ch-Ua-Platform": '"Windows"',
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "same-origin" if referer and _origin_for(referer) == origin else "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if referer:
+        headers["Referer"] = referer
+    elif origin:
+        headers["Referer"] = origin + "/"
     if cookie_header:
         headers["Cookie"] = cookie_header
     response = requests.get(url, headers=headers, timeout=30)
     response.raise_for_status()
     response.encoding = response.apparent_encoding or response.encoding
     return response.text
+
+
+def apply_stealth(driver) -> None:
+    """Hide the most obvious automation fingerprints on `driver`. Idempotent;
+    safe to call multiple times. Best-effort — if selenium-stealth isn't
+    installed or a CDP call fails, we keep going but log to stderr.
+    """
+    import sys
+
+    # 1. selenium-stealth: patches navigator.webdriver, plugins, languages,
+    #    chrome runtime, permissions, webgl vendor/renderer, etc.
+    try:
+        from selenium_stealth import stealth as _stealth
+
+        _stealth(
+            driver,
+            languages=["zh-CN", "zh"],
+            vendor="Google Inc.",
+            platform="Win32",
+            webgl_vendor="Intel Inc.",
+            renderer="Intel Iris OpenGL Engine",
+            fix_hairline=True,
+        )
+    except ImportError:
+        print(
+            "[stealth] selenium-stealth not installed; pip install selenium-stealth "
+            "to enable webdriver/permissions/webgl fingerprint patches.",
+            file=sys.stderr,
+        )
+    except Exception as exc:  # never let stealth setup kill the run
+        print(f"[stealth] selenium-stealth init failed: {exc!r}", file=sys.stderr)
+
+    # 2. CDP belt-and-braces: re-hide navigator.webdriver on every new document,
+    #    in case the page reloads or opens a new frame. This runs before any
+    #    site script executes.
+    try:
+        driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": (
+                    "Object.defineProperty(navigator, 'webdriver', "
+                    "{get: () => undefined});"
+                )
+            },
+        )
+    except Exception as exc:
+        print(f"[stealth] CDP webdriver hide failed: {exc!r}", file=sys.stderr)
 
 
 def parse_platform_html(platform: str, html: str, source_url: str) -> list[NormalizedJob]:
@@ -366,6 +446,9 @@ def capture_with_browser(
     else:
         raise ValueError(f"Unsupported browser: {browser}")
 
+    # Always hide the obvious automation fingerprints before navigating
+    apply_stealth(driver)
+
     try:
         captured: list[tuple[str, str]] = []
         for index, url in enumerate(urls):
@@ -390,7 +473,11 @@ def attach_chrome_driver(driver_path: str, debugger_address: str, browser_binary
     if browser_binary:
         options.binary_location = browser_binary
     service = ChromeService(executable_path=driver_path) if driver_path else ChromeService()
-    return webdriver.Chrome(service=service, options=options)
+    driver = webdriver.Chrome(service=service, options=options)
+    # Apply stealth patches immediately so every subsequent navigation is
+    # protected without callers needing to remember.
+    apply_stealth(driver)
+    return driver
 
 
 def wait_for_boss_job_cards(driver, timeout: float = 20.0) -> None:
